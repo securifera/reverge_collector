@@ -103,7 +103,8 @@ while getopts ":a:" opt; do
   esac
 done
 
-cd "$( dirname "${BASH_SOURCE[0]}" )"
+collector_source_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
+cd "$collector_source_dir" || exit 1
 
 # Check if python3 command is available
 if command -v python3 &>/dev/null; then
@@ -189,11 +190,25 @@ cd /tmp; gh_release_json securifera/nmap | jq -r ".assets[] | select(.name | con
 verify_binary nmap /usr/local/bin/nmap
 
 # Install Go (required to build naabu / nuclei / httpx from source).
-if ! command -v go &>/dev/null; then
+if ! command -v go >/dev/null 2>&1; then
     GO_VERSION=$(curl -s https://go.dev/VERSION?m=text | head -1)
     cd /tmp; wget -q "https://go.dev/dl/${GO_VERSION}.linux-amd64.tar.gz"; sudo tar -C /usr/local -xzf "${GO_VERSION}.linux-amd64.tar.gz"; rm "${GO_VERSION}.linux-amd64.tar.gz"
     export PATH=$PATH:/usr/local/go/bin
 fi
+
+# Install the passive HTTP response fingerprint helper from the pinned module.
+fingerprint_build_dir=$(mktemp -d) || exit 1
+if ! (cd "$collector_source_dir/tools/http-fingerprint" &&
+    CGO_ENABLED=0 go build -buildvcs=false -trimpath -mod=readonly \
+        -o "$fingerprint_build_dir/reverge-http-fingerprint" .) ||
+    ! sudo install -m 0755 "$fingerprint_build_dir/reverge-http-fingerprint" \
+        /usr/local/bin/reverge-http-fingerprint; then
+    rm -rf "$fingerprint_build_dir"
+    echo 'INSTALL ERROR: could not build or install reverge-http-fingerprint' >&2
+    exit 1
+fi
+rm -rf "$fingerprint_build_dir"
+verify_binary reverge-http-fingerprint /usr/local/bin/reverge-http-fingerprint
 
 # Install naabu — built from the securifera fork's source.
 # Background: projectdiscovery's published release binaries (every tag we
@@ -328,7 +343,20 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 . "$HOME/.cargo/env"
 pipx ensurepath
-pipx install git+https://github.com/securifera/NetExec
+
+# The securifera/NetExec fork still pins `certipy-ad @ git+.../Pennyw0rth/Certipy`,
+# but that repo's package was renamed to `certipy-nxc`. pip rejects the git URL
+# ("inconsistent name: expected 'certipy-ad', but metadata has 'certipy-nxc'"),
+# falls back to PyPI's certipy-ad, and fails with `certipy-ad (unavailable)`.
+# certipy-nxc ships the same `certipy` module, so clone the fork, repoint the pin
+# at it, and install from the local copy. The sed is a no-op once the fork's
+# pyproject is fixed upstream, at which point this can go back to a plain
+# `pipx install git+https://github.com/securifera/NetExec`.
+cd /tmp
+rm -rf /tmp/NetExec
+git clone https://github.com/securifera/NetExec
+sed -i -E 's|"certipy-ad[^"]*"|"certipy-nxc>=5.1.0.post1"|' /tmp/NetExec/pyproject.toml
+pipx install /tmp/NetExec
 ~/.local/bin/netexec --version
 
 # Install metasploit.  The msfinstall script just bootstraps an apt repo and

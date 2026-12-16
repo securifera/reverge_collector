@@ -5,6 +5,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import subprocess
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -243,6 +247,190 @@ def _fake_response(status_code=200, reason='OK', headers=None, text='', content=
     return resp
 
 
+@pytest.fixture
+def observation_http_server():
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            redirect = {
+                '/start': '/final',
+                '/proxy-redirect': 'http://collector-evidence.invalid/endpoint',
+            }.get(self.path)
+            if redirect:
+                self.send_response(302)
+                self.send_header('Location', redirect)
+                self.end_headers()
+                return
+            body = b'observed body'
+            self.send_response(200)
+            if self.path == '/technology':
+                body = b'<meta name="generator" content="ExampleCMS 1.2">'
+                self.send_header('Content-Type', 'text/html')
+                self.send_header('Set-Cookie', 'first=value1')
+                self.send_header('Set-Cookie', 'second=value2')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    with HTTPServer(('127.0.0.1', 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
+        thread.start()
+        try:
+            yield f'http://127.0.0.1:{server.server_port}'
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_execute_http_request_observes_final_direct_response(observation_http_server, monkeypatch):
+    monkeypatch.setenv('no_proxy', '127.0.0.1')
+    monkeypatch.setattr(job_executor.shutil, 'which', lambda name: None)
+    requested_url = observation_http_server + '/start'
+
+    out = job_executor.execute_http_request(
+        {'url': requested_url, 'headers': {'Host': 'vhost.example'}, 'timeout': 2}
+    )
+
+    assert out['exit_code'] == 0
+    assert out['output_text'].endswith('\n\nobserved body')
+    assert out['http_observation'] == {
+        'version': 1,
+        'requested_url': requested_url,
+        'effective_url': observation_http_server + '/final',
+        'effective_host_header': 'vhost.example',
+        'status': 200,
+        'peer_ipv4': '127.0.0.1',
+        'content_length': len(b'observed body'),
+    }
+
+
+def test_execute_http_request_omits_peer_when_proxied(observation_http_server, monkeypatch):
+    monkeypatch.setenv('http_proxy', observation_http_server)
+    monkeypatch.setenv('no_proxy', '127.0.0.1')
+    monkeypatch.setattr(job_executor.shutil, 'which', lambda name: None)
+    url = observation_http_server + '/proxy-redirect'
+
+    out = job_executor.execute_http_request({'url': url, 'timeout': 2})
+
+    assert out['exit_code'] == 0
+    assert out['http_observation'] == {
+        'version': 1,
+        'requested_url': url,
+        'effective_url': 'http://collector-evidence.invalid/endpoint',
+        'status': 200,
+        'content_length': len(b'observed body'),
+    }
+
+
+def test_execute_http_request_keeps_observation_without_peer_or_content_length(monkeypatch):
+    monkeypatch.setattr(job_executor.shutil, 'which', lambda name: None)
+    url = 'http://example.com/missing'
+    response = _fake_response(404, 'Not Found', {'Content-Length': 'invalid'}, text='nope')
+    response.url = url
+    with patch('reverge_collector.job_executor.requests.request', return_value=response):
+        out = job_executor.execute_http_request({'url': url})
+
+    assert out['exit_code'] == 0
+    assert out['output_text'] == 'HTTP 404 Not Found\nContent-Length: invalid\n\nnope'
+    assert out['http_observation'] == {
+        'version': 1,
+        'requested_url': url,
+        'effective_url': url,
+        'status': 404,
+    }
+
+
+_DETECTOR = {'engine': 'wappalyzergo', 'version': 'v0.2.0', 'ruleset_sha256': 'a' * 64}
+
+
+def test_execute_http_request_fingerprints_the_captured_response(
+    observation_http_server, monkeypatch
+):
+    monkeypatch.setenv('no_proxy', '127.0.0.1')
+    helper = '/usr/local/bin/reverge-http-fingerprint'
+    fingerprints = {
+        'technologies': [{'product': 'ExampleCMS', 'version': '1.2'}],
+        'technology_detector': _DETECTOR,
+    }
+    monkeypatch.setattr(job_executor.shutil, 'which', lambda name: helper)
+
+    with patch.object(
+        job_executor.subprocess,
+        'run',
+        return_value=SimpleNamespace(stdout=json.dumps(fingerprints).encode()),
+    ) as run:
+        out = job_executor.execute_http_request({'url': observation_http_server + '/technology'})
+
+    assert out['exit_code'] == 0
+    assert out['http_observation']['technologies'] == fingerprints['technologies']
+    assert out['http_observation']['technology_detector'] == _DETECTOR
+    assert out['output_text'].endswith('\n\n<meta name="generator" content="ExampleCMS 1.2">')
+    run.assert_called_once()
+    assert run.call_args.args == ([helper],)
+    assert run.call_args.kwargs['timeout'] == 5
+    payload = json.loads(run.call_args.kwargs['input'])
+    assert payload['headers']['Set-Cookie'] == ['first=value1', 'second=value2']
+    assert (
+        base64.b64decode(payload['body_b64']) == b'<meta name="generator" content="ExampleCMS 1.2">'
+    )
+
+
+@pytest.mark.parametrize(
+    'content_type,detector_body_size', [('text/html', 256 * 1024), ('application/pdf', 0)]
+)
+def test_http_fingerprinting_bounds_body_without_truncating_result(
+    content_type, detector_body_size, monkeypatch
+):
+    url = 'https://inventory.example/report'
+    response = _fake_response(headers={'Content-Type': content_type}, text='x' * (270 * 1024))
+    response.url = url
+    monkeypatch.setattr(
+        job_executor.shutil, 'which', lambda name: '/usr/local/bin/reverge-http-fingerprint'
+    )
+    completed = SimpleNamespace(
+        stdout=json.dumps({'technologies': [], 'technology_detector': _DETECTOR}).encode()
+    )
+    with (
+        patch.object(job_executor.requests, 'request', return_value=response),
+        patch.object(job_executor.subprocess, 'run', return_value=completed) as run,
+    ):
+        out = job_executor.execute_http_request({'url': url})
+
+    assert out['exit_code'] == 0
+    payload = json.loads(run.call_args.kwargs['input'])
+    assert len(base64.b64decode(payload['body_b64'])) == detector_body_size
+    assert base64.b64decode(out['output_blob_b64']).endswith(b'x' * (270 * 1024))
+
+
+@pytest.mark.parametrize(
+    'helper_error', [subprocess.TimeoutExpired('reverge-http-fingerprint', 5), None]
+)
+def test_http_fingerprinting_failure_preserves_the_http_result(helper_error, monkeypatch):
+    url = 'https://inventory.example/'
+    response = _fake_response(text='raw response')
+    response.url = url
+    monkeypatch.setattr(
+        job_executor.shutil, 'which', lambda name: '/usr/local/bin/reverge-http-fingerprint'
+    )
+    with (
+        patch.object(job_executor.requests, 'request', return_value=response),
+        patch.object(
+            job_executor.subprocess,
+            'run',
+            return_value=SimpleNamespace(stdout=b'invalid'),
+            side_effect=helper_error,
+        ),
+    ):
+        out = job_executor.execute_http_request({'url': url})
+
+    assert out['exit_code'] == 0
+    assert out['output_text'].endswith('\n\nraw response')
+    assert out['http_observation']['effective_url'] == url
+    assert 'technologies' not in out['http_observation']
+
+
 def test_execute_http_request_get_returns_status_and_body():
     with patch('reverge_collector.job_executor.requests.request') as m:
         m.return_value = _fake_response(
@@ -339,6 +527,7 @@ def test_execute_http_request_handles_connection_error():
         out = job_executor.execute_http_request({'url': 'http://localhost:1/x'})
     assert out['exit_code'] == -1
     assert '[ERROR]' in out['output_text']
+    assert 'http_observation' not in out
 
 
 def test_execute_http_request_truncates_long_body():

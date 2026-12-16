@@ -9,11 +9,16 @@ Python script execution.
 
 import base64
 import hashlib
+import ipaddress
 import json
 import logging
 import os
+import re
+import shutil
+import socket
 import subprocess
 import tempfile
+from collections.abc import Mapping
 from typing import Optional
 
 import requests
@@ -31,6 +36,12 @@ _MAX_DOWNLOAD_BYTES = 4 * 1024 * 1024
 
 # Block size for streaming whole-file hashing.
 _HASH_BLOCK = 1024 * 1024
+
+_FINGERPRINT_BODY_BYTES = 256 * 1024
+_FINGERPRINT_HEADER_BYTES = 32 * 1024
+_FINGERPRINT_INPUT_BYTES = 512 * 1024
+_FINGERPRINT_OUTPUT_BYTES = 128 * 1024
+_FINGERPRINT_TIMEOUT = 5
 
 
 def _text_result_with_overflow(output_text: str, output_bytes: bytes, exit_code: int) -> dict:
@@ -339,6 +350,193 @@ def execute_directory_list(args: dict) -> dict:
         }
 
 
+def _direct_http_peer_ipv4(response, proxies) -> Optional[str]:
+    """Read the direct peer before Requests consumes the response body."""
+    try:
+        if proxies is None or requests.utils.select_proxy(response.url, proxies):
+            return None
+        raw = response.raw
+        sock = getattr(raw.connection, 'sock', None)
+        if sock is None:
+            # When the server closes the connection, http.client can detach the
+            # socket from the connection while its response still holds it open.
+            sock = raw._fp.fp.raw._sock
+        if sock.family == socket.AF_INET:
+            return str(ipaddress.IPv4Address(sock.getpeername()[0]))
+    except (AttributeError, IndexError, OSError, TypeError, ValueError):
+        # Socket access is best effort across HTTP transports and urllib3 versions.
+        pass
+    return None
+
+
+def _fingerprint_headers(response) -> dict:
+    """Keep repeated response headers within the detector's input budget."""
+    raw_headers = getattr(getattr(response, 'raw', None), 'headers', None)
+    use_raw_headers = isinstance(raw_headers, Mapping) and callable(
+        getattr(raw_headers, 'getlist', None)
+    )
+    source = raw_headers if use_raw_headers else response.headers
+    selected = {}
+    remaining = _FINGERPRINT_HEADER_BYTES
+    for name in source:
+        if len(selected) == 128:
+            break
+        name_cost = len(name.encode('utf-8')) + 4
+        values = source.getlist(name) if use_raw_headers else [source[name]]
+        kept = []
+        value_budget = remaining - name_cost
+        for value in values:
+            cost = len(value.encode('utf-8')) + 4
+            if cost <= value_budget:
+                kept.append(value)
+                value_budget -= cost
+        if kept:
+            selected[name] = kept
+            remaining = value_budget
+    return selected
+
+
+def _parse_http_fingerprints(stdout: bytes) -> Optional[dict]:
+    if len(stdout) > _FINGERPRINT_OUTPUT_BYTES:
+        return None
+    result = json.loads(stdout)
+    if not isinstance(result, dict):
+        return None
+    technologies = result.get('technologies')
+    detector = result.get('technology_detector')
+    if (
+        not isinstance(technologies, list)
+        or len(technologies) > 64
+        or not isinstance(detector, dict)
+    ):
+        return None
+    version = detector.get('version')
+    digest = detector.get('ruleset_sha256')
+    if (
+        detector.get('engine') != 'wappalyzergo'
+        or not isinstance(version, str)
+        or not 0 < len(version) <= 64
+        or not isinstance(digest, str)
+        or re.fullmatch(r'[0-9a-f]{64}', digest) is None
+    ):
+        return None
+
+    matches = []
+    for entry in technologies:
+        if not isinstance(entry, dict):
+            return None
+        product = entry.get('product')
+        if (
+            not isinstance(product, str)
+            or not product.strip()
+            or len(product.encode('utf-8')) > 256
+        ):
+            return None
+        match = {'product': product}
+        for field, limit in (('version', 64), ('cpe', 512)):
+            value = entry.get(field)
+            if isinstance(value, str) and 0 < len(value.encode('utf-8')) <= limit:
+                match[field] = value
+        matches.append(match)
+
+    return {
+        'technologies': matches,
+        'technology_detector': {
+            'engine': 'wappalyzergo',
+            'version': version,
+            'ruleset_sha256': digest,
+        },
+    }
+
+
+def _fingerprint_http_response(response) -> Optional[dict]:
+    """Analyze only the existing response using the local fingerprinting helper."""
+    helper_path = shutil.which('reverge-http-fingerprint')
+    if helper_path is None:
+        return None
+    try:
+        media_type = response.headers.get('Content-Type', '').partition(';')[0].strip().lower()
+        body = b''
+        if (
+            not media_type
+            or media_type.startswith('text/')
+            or media_type == 'application/xhtml+xml'
+        ):
+            body = response.content[:_FINGERPRINT_BODY_BYTES]
+        payload = {
+            'headers': _fingerprint_headers(response),
+            'body_b64': base64.b64encode(body).decode('ascii'),
+        }
+        request_bytes = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode(
+            'utf-8'
+        )
+        if len(request_bytes) > _FINGERPRINT_INPUT_BYTES:
+            return None
+        completed = subprocess.run(
+            [helper_path],
+            input=request_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=_FINGERPRINT_TIMEOUT,
+            check=True,
+        )
+        return _parse_http_fingerprints(completed.stdout)
+    except (
+        AttributeError,
+        OSError,
+        RecursionError,
+        subprocess.SubprocessError,
+        TypeError,
+        ValueError,
+    ) as exc:
+        logger.debug('HTTP technology fingerprinting failed (%s)', type(exc).__name__)
+        return None
+
+
+def _http_observation(requested_url, response, peer_ipv4) -> Optional[dict]:
+    effective_url = getattr(response, 'url', None)
+    if (
+        not isinstance(requested_url, str)
+        or not isinstance(effective_url, str)
+        or not effective_url
+    ):
+        return None
+
+    status = response.status_code
+    if not isinstance(status, int) or not 100 <= status <= 599:
+        return None
+    observation = {
+        'version': 1,
+        'requested_url': requested_url,
+        'effective_url': effective_url,
+        'status': status,
+    }
+    if peer_ipv4 is not None:
+        observation['peer_ipv4'] = peer_ipv4
+
+    request_headers = getattr(getattr(response, 'request', None), 'headers', None)
+    if request_headers is not None:
+        host = request_headers.get('Host')
+        if isinstance(host, str) and 0 < len(host) <= 255:
+            observation['effective_host_header'] = host
+
+    length = response.headers.get('Content-Length')
+    if (
+        isinstance(length, str)
+        and len(length) <= 10
+        and length.isascii()
+        and length.isdecimal()
+        and not response.headers.get('Transfer-Encoding')
+    ):
+        content_length = int(length)
+        if content_length <= 2_147_483_647:
+            observation['content_length'] = content_length
+    fingerprints = _fingerprint_http_response(response)
+    if fingerprints is not None:
+        observation.update(fingerprints)
+    return observation
+
+
 def execute_http_request(args: dict) -> dict:
     """Make a single HTTP request and return status, headers, and body.
 
@@ -371,6 +569,14 @@ def execute_http_request(args: dict) -> dict:
         body = args.get('body')
     timeout = args.get('timeout', 30)
     verify = args.get('verify', False)
+    peer_ipv4 = None
+
+    def observe_peer(response, **kwargs):
+        nonlocal peer_ipv4
+        # Requests calls the hook for each redirect hop. Replace the value on
+        # every hop, including when the final connection has no direct peer.
+        peer_ipv4 = _direct_http_peer_ipv4(response, kwargs.get('proxies'))
+
     try:
         resp = requests.request(
             method=method,
@@ -379,6 +585,7 @@ def execute_http_request(args: dict) -> dict:
             data=body,
             timeout=timeout,
             verify=verify,
+            hooks={'response': observe_peer},
         )
         header_lines = '\n'.join('%s: %s' % (k, v) for k, v in resp.headers.items())
         prefix = 'HTTP %d %s\n%s\n\n' % (
@@ -390,7 +597,11 @@ def execute_http_request(args: dict) -> dict:
         # response bytes in an overflow blob.  This is important for a file
         # fetched via HTTP: ``resp.text`` can be lossy for binary responses.
         output = prefix + resp.text
-        return _text_result_with_overflow(output, prefix.encode('utf-8') + resp.content, 0)
+        result = _text_result_with_overflow(output, prefix.encode('utf-8') + resp.content, 0)
+        observation = _http_observation(url, resp, peer_ipv4)
+        if observation is not None:
+            result['http_observation'] = observation
+        return result
     except Exception as e:
         return {
             'output_text': '[ERROR] %s' % e,
