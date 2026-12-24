@@ -235,15 +235,16 @@ rm -rf "$proxify_build_dir"
 verify_binary reverge-proxify /usr/local/bin/reverge-proxify
 
 # Proxify reuses one collector-local CA. The collector runtime account needs
-# read access because each job starts its own unprivileged proxy process. Keep
-# the directory and key non-writable and grant access through a dedicated
-# supplementary group; unrelated local users retain no access.
+# read access because each job starts its own unprivileged proxy process. Use
+# its primary group: Synack deliberately strips supplementary groups when it
+# enters the scanner identity, so a dedicated added group is not inherited.
+# The directory and key remain non-writable by that group.
 proxify_config_dir=/etc/reverge-proxify
 proxify_ca_file=/usr/local/share/ca-certificates/reverge-proxify.crt
-proxify_runtime_group=reverge-proxify
-sudo groupadd -f -r "$proxify_runtime_group"
-if [ "$collector_runtime_user" != root ]; then
-    sudo usermod -a -G "$proxify_runtime_group" "$collector_runtime_user"
+proxify_runtime_group=$(id -gn "$collector_runtime_user")
+if [ -z "$proxify_runtime_group" ]; then
+    echo "INSTALL ERROR: could not resolve primary group for $collector_runtime_user" >&2
+    exit 1
 fi
 sudo install -d -o root -g "$proxify_runtime_group" -m 0750 "$proxify_config_dir"
 if ! sudo /usr/local/bin/reverge-proxify \
