@@ -57,7 +57,6 @@ def _fake_proxify(tmp_path: Path, records=None, *, ready=True) -> str:
         #!/usr/bin/env python3
         import argparse
         import json
-        import os
         import signal
         import socket
         import time
@@ -67,19 +66,7 @@ def _fake_proxify(tmp_path: Path, records=None, *, ready=True) -> str:
         parser.add_argument('-config-directory')
         parser.add_argument('-observations')
         parser.add_argument('-ready-file')
-        parser.add_argument('-out-ca')
         args = parser.parse_args()
-
-        if args.out_ca:
-            os.makedirs(args.config_directory, mode=0o700, exist_ok=True)
-            certificate = 'job-scoped test CA\\n'
-            with open(os.path.join(args.config_directory, 'cacert.pem'), 'w') as output:
-                output.write(certificate)
-            with open(os.path.join(args.config_directory, 'cakey.pem'), 'w') as output:
-                output.write('job-scoped test key\\n')
-            with open(args.out_ca, 'w') as output:
-                output.write(certificate)
-            raise SystemExit(0)
 
         host, port = args.http_addr.rsplit(':', 1)
         listener = socket.socket()
@@ -119,45 +106,6 @@ def _ca_file(tmp_path: Path) -> str:
     path = tmp_path / 'capture-ca.pem'
     path.write_text('test CA', encoding='utf-8')
     return str(path)
-
-
-def test_default_capture_uses_a_private_job_scoped_ca(tmp_path):
-    capture = HttpCapture(
-        proxify_path=_fake_proxify(tmp_path),
-        proxychains_path='/bin/true',
-    )
-
-    with capture:
-        assert capture.enabled
-        ca_path = Path(capture.environment['SSL_CERT_FILE'])
-        ca_directory = ca_path.parent / 'ca'
-        key_path = ca_directory / 'cakey.pem'
-        assert ca_path.read_text(encoding='utf-8') == 'job-scoped test CA\n'
-        assert key_path.read_text(encoding='utf-8') == 'job-scoped test key\n'
-        assert stat.S_IMODE(ca_directory.stat().st_mode) == 0o700
-        assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
-        assert stat.S_IMODE(ca_path.stat().st_mode) == 0o644
-
-    assert not ca_path.exists()
-    assert not key_path.exists()
-
-
-def test_ephemeral_ca_requires_all_generated_material(tmp_path):
-    script = tmp_path / 'no-ca-material.py'
-    script.write_text('#!/usr/bin/env python3\n', encoding='utf-8')
-    script.chmod(0o700)
-    capture = HttpCapture(
-        proxify_path=str(script),
-        proxychains_path='/bin/true',
-    )
-
-    with capture:
-        assert not capture.enabled
-        assert capture.proxy_port is None
-
-    summary = capture.attach_result({})['http_capture']
-    assert summary['status'] == 'unavailable'
-    assert summary['reason'] == 'ca_material_invalid'
 
 
 def test_capture_builds_isolated_environment_and_attaches_observations(tmp_path):

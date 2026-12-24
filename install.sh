@@ -106,6 +106,15 @@ done
 collector_source_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
 cd "$collector_source_dir" || exit 1
 
+# The Synack image runs collector jobs as its provisioned SSH account even
+# when installation is launched through sudo. Deployments with a different
+# service identity can set REVERGE_COLLECTOR_USER explicitly.
+collector_runtime_user=${REVERGE_COLLECTOR_USER:-${SUDO_USER:-$(id -un)}}
+if ! id -u "$collector_runtime_user" >/dev/null 2>&1; then
+    echo "INSTALL ERROR: collector runtime user does not exist: $collector_runtime_user" >&2
+    exit 1
+fi
+
 # Check if python3 command is available
 if command -v python3 &>/dev/null; then
     PYTHON_CMD="python3"
@@ -225,19 +234,33 @@ fi
 rm -rf "$proxify_build_dir"
 verify_binary reverge-proxify /usr/local/bin/reverge-proxify
 
-# Proxify reuses one collector-local CA. The private key stays in a root-only
-# directory while the public certificate is installed into the system trust
-# store for command-line clients routed through the per-job proxy.
+# Proxify reuses one collector-local CA. The collector runtime account needs
+# read access because each job starts its own unprivileged proxy process. Keep
+# the directory and key non-writable and grant access through a dedicated
+# supplementary group; unrelated local users retain no access.
 proxify_config_dir=/etc/reverge-proxify
 proxify_ca_file=/usr/local/share/ca-certificates/reverge-proxify.crt
-sudo install -d -m 0700 "$proxify_config_dir"
+proxify_runtime_group=reverge-proxify
+sudo groupadd -f -r "$proxify_runtime_group"
+if [ "$collector_runtime_user" != root ]; then
+    sudo usermod -a -G "$proxify_runtime_group" "$collector_runtime_user"
+fi
+sudo install -d -o root -g "$proxify_runtime_group" -m 0750 "$proxify_config_dir"
 if ! sudo /usr/local/bin/reverge-proxify \
     -config-directory "$proxify_config_dir" -out-ca "$proxify_ca_file"; then
     echo 'INSTALL ERROR: could not initialize the reverge-proxify CA' >&2
     exit 1
 fi
-sudo chmod 0600 "$proxify_config_dir/cakey.pem"
-sudo chmod 0644 "$proxify_config_dir/cacert.pem" "$proxify_ca_file"
+sudo chown root:"$proxify_runtime_group" \
+    "$proxify_config_dir/cakey.pem" "$proxify_config_dir/cacert.pem"
+sudo chmod 0640 "$proxify_config_dir/cakey.pem"
+sudo chmod 0644 "$proxify_config_dir/cacert.pem"
+sudo chown root:root "$proxify_ca_file"
+sudo chmod 0644 "$proxify_ca_file"
+if ! sudo -u "$collector_runtime_user" test -r "$proxify_config_dir/cakey.pem"; then
+    echo "INSTALL ERROR: $collector_runtime_user cannot read the Proxify CA key" >&2
+    exit 1
+fi
 sudo update-ca-certificates
 
 # Install naabu — built from the securifera fork's source.
