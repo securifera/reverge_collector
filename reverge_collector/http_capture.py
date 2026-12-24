@@ -16,6 +16,7 @@ import re
 import shlex
 import signal
 import socket
+import stat
 import subprocess
 import tempfile
 import threading
@@ -33,11 +34,15 @@ _HTTP_ADDR_FLAG = '-http-addr'
 _CONFIG_DIRECTORY_FLAG = '-config-directory'
 _OBSERVATIONS_FLAG = '-observations'
 _READY_FILE_FLAG = '-ready-file'
+_OUT_CA_FLAG = '-out-ca'
 
 _DEFAULT_CONFIG_DIR = '/etc/reverge-proxify'
 _DEFAULT_CA_CERT = '/usr/local/share/ca-certificates/reverge-proxify.crt'
 _DEFAULT_PROXIFY_BIN = '/usr/local/bin/reverge-proxify'
 _DEFAULT_PROXYCHAINS_BIN = '/usr/bin/proxychains4'
+_CA_CERT_NAME = 'cacert.pem'
+_CA_KEY_NAME = 'cakey.pem'
+_MAX_CA_MATERIAL_BYTES = 64 * 1024
 _MAX_READY_FILE_BYTES = 16 * 1024
 _MAX_CAPTURE_FILE_BYTES = 4 * 1024 * 1024
 _MAX_OBSERVATION_LINE_BYTES = 64 * 1024
@@ -225,6 +230,7 @@ class HttpCapture:
         proxychains_path: Optional[str] = None,
         config_directory: Optional[str] = None,
         ca_cert_path: Optional[str] = None,
+        ephemeral_ca: Optional[bool] = None,
         startup_timeout: float = 5.0,
         shutdown_timeout: float = 2.0,
     ):
@@ -235,12 +241,20 @@ class HttpCapture:
         self._requested_proxychains_path = proxychains_path or os.environ.get(
             'REVERGE_PROXYCHAINS_BIN', _DEFAULT_PROXYCHAINS_BIN
         )
-        self._config_directory = config_directory or os.environ.get(
-            'REVERGE_PROXIFY_CONFIG_DIR', _DEFAULT_CONFIG_DIR
+        configured_directory = config_directory or os.environ.get('REVERGE_PROXIFY_CONFIG_DIR')
+        configured_ca_cert = ca_cert_path or os.environ.get('REVERGE_PROXIFY_CA_CERT')
+        # The safe default is one CA per job. Synack collectors can run as an
+        # unprivileged, ephemeral OS user, which must not be granted access to
+        # the long-lived interception key under /etc/reverge-proxify. Explicit
+        # paths retain the provisioned-CA mode for controlled deployments and
+        # backwards-compatible embedding/tests.
+        self._ephemeral_ca = (
+            configured_directory is None and configured_ca_cert is None
+            if ephemeral_ca is None
+            else bool(ephemeral_ca)
         )
-        self._ca_cert_path = ca_cert_path or os.environ.get(
-            'REVERGE_PROXIFY_CA_CERT', _DEFAULT_CA_CERT
-        )
+        self._config_directory = configured_directory or _DEFAULT_CONFIG_DIR
+        self._ca_cert_path = configured_ca_cert or _DEFAULT_CA_CERT
         self._startup_timeout = max(float(startup_timeout), 0.05)
         self._shutdown_timeout = max(float(shutdown_timeout), 0.05)
 
@@ -364,7 +378,9 @@ class HttpCapture:
         if proxychains_path is None:
             self._summary['reason'] = 'proxychains4_unavailable'
             return self
-        if not os.path.isfile(self._ca_cert_path) or not os.access(self._ca_cert_path, os.R_OK):
+        if self._ephemeral_ca is False and (
+            not os.path.isfile(self._ca_cert_path) or not os.access(self._ca_cert_path, os.R_OK)
+        ):
             self._summary['reason'] = 'ca_certificate_unavailable'
             return self
 
@@ -376,8 +392,11 @@ class HttpCapture:
         log_path = temporary_path / 'proxify.log'
 
         try:
-            self._proxy_port = _allocate_loopback_port()
             self._log_handle = open(log_path, 'w', encoding='utf-8')
+            if self._ephemeral_ca and not self._initialize_ephemeral_ca(temporary_path):
+                return self
+
+            self._proxy_port = _allocate_loopback_port()
             command = [
                 proxify_path,
                 _HTTP_ADDR_FLAG,
@@ -394,6 +413,7 @@ class HttpCapture:
                 stdin=subprocess.DEVNULL,
                 stdout=self._log_handle,
                 stderr=subprocess.STDOUT,
+                env=_without_proxy_environment(self._base_environment),
                 start_new_session=True,
             )
             ready = self._wait_until_ready()
@@ -434,6 +454,80 @@ class HttpCapture:
             self._summary['reason'] = 'proxy_start_failed'
             self._stop_process()
         return self
+
+    @staticmethod
+    def _valid_ca_material(path: Path) -> bool:
+        """Accept only a small, non-symlink regular file owned by this job."""
+        try:
+            metadata = path.lstat()
+        except OSError:
+            return False
+        return (
+            stat.S_ISREG(metadata.st_mode)
+            and not stat.S_ISLNK(metadata.st_mode)
+            and metadata.st_uid == os.geteuid()
+            and 0 < metadata.st_size <= _MAX_CA_MATERIAL_BYTES
+        )
+
+    def _initialize_ephemeral_ca(self, temporary_path: Path) -> bool:
+        """Generate CA material private to this capture's temporary directory.
+
+        The command being observed runs with the same OS identity as the
+        collector and may therefore read its own short-lived key. It never gets
+        access to the persistent, system-trusted key. The whole directory is
+        deleted by ``close`` after the job finishes.
+        """
+        config_path = temporary_path / 'ca'
+        exported_cert = temporary_path / 'ca.crt'
+        try:
+            config_path.mkdir(mode=0o700)
+            completed = subprocess.run(
+                [
+                    self._proxify_path,
+                    _CONFIG_DIRECTORY_FLAG,
+                    str(config_path),
+                    _OUT_CA_FLAG,
+                    str(exported_cert),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=self._log_handle,
+                stderr=subprocess.STDOUT,
+                env=_without_proxy_environment(self._base_environment),
+                timeout=self._startup_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            self._summary['reason'] = 'ca_initialization_timeout'
+            return False
+        except (OSError, subprocess.SubprocessError, ValueError):
+            self._summary['reason'] = 'ca_initialization_failed'
+            return False
+
+        if completed.returncode != 0:
+            self._summary['reason'] = 'ca_initialization_failed'
+            return False
+
+        config_cert = config_path / _CA_CERT_NAME
+        config_key = config_path / _CA_KEY_NAME
+        material = (config_cert, config_key, exported_cert)
+        if not all(self._valid_ca_material(path) for path in material):
+            self._summary['reason'] = 'ca_material_invalid'
+            return False
+        try:
+            if config_cert.read_bytes() != exported_cert.read_bytes():
+                self._summary['reason'] = 'ca_material_invalid'
+                return False
+            os.chmod(config_path, 0o700)
+            os.chmod(config_key, 0o600)
+            os.chmod(config_cert, 0o644)
+            os.chmod(exported_cert, 0o644)
+        except OSError:
+            self._summary['reason'] = 'ca_material_invalid'
+            return False
+
+        self._config_directory = str(config_path)
+        self._ca_cert_path = str(exported_cert)
+        return True
 
     def _wait_until_ready(self) -> Optional[bool]:
         """Return True when ready, False on early exit, and None on timeout."""
