@@ -284,6 +284,19 @@ def observation_http_server():
             thread.join()
 
 
+def test_http_job_returns_connected_ipv4_for_hostname(observation_http_server, monkeypatch):
+    monkeypatch.setenv('no_proxy', 'localhost')
+    monkeypatch.setattr(job_executor.shutil, 'which', lambda name: None)
+    url = observation_http_server.replace('127.0.0.1', 'localhost') + '/status'
+
+    result = job_executor.run_job('http_request', json.dumps({'url': url, 'timeout': 2}))
+
+    assert result['exit_code'] == 0
+    observation = json.loads(json.dumps(result))['http_observation']
+    assert observation['requested_url'] == observation['effective_url'] == url
+    assert observation['peer_ipv4'] == '127.0.0.1'
+
+
 def test_execute_http_request_observes_final_direct_response(observation_http_server, monkeypatch):
     monkeypatch.setenv('no_proxy', '127.0.0.1')
     monkeypatch.setattr(job_executor.shutil, 'which', lambda name: None)
@@ -565,6 +578,41 @@ def test_run_job_dispatches_http_request():
 def test_run_job_dispatches_shell():
     out = job_executor.run_job('shell', {'command': 'echo dispatch-test'})
     assert 'dispatch-test' in out['output_text']
+
+
+def test_run_job_routes_shell_through_job_scoped_http_capture():
+    capture = MagicMock()
+    capture.enabled = True
+    capture.environment = {'CAPTURE_ENV': '1'}
+    capture.wrap_argv.side_effect = lambda argv: ['proxychains4', *argv]
+    capture.attach_result.side_effect = lambda result: {
+        **result,
+        'http_observations': [{'version': 1}],
+    }
+    context = MagicMock()
+    context.__enter__.return_value = capture
+
+    completed = SimpleNamespace(stdout=b'captured\n', returncode=0)
+    with (
+        patch.object(job_executor, 'HttpCapture', return_value=context),
+        patch.object(job_executor.subprocess, 'run', return_value=completed) as run,
+    ):
+        out = job_executor.run_job('shell', {'command': 'curl https://example.test/'})
+
+    assert out['http_observations'] == [{'version': 1}]
+    run.assert_called_once_with(
+        [
+            'proxychains4',
+            '/bin/sh',
+            '-c',
+            'curl https://example.test/',
+        ],
+        env={'CAPTURE_ENV': '1'},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=300,
+    )
+    capture.attach_result.assert_called_once()
 
 
 def test_run_job_accepts_json_string():

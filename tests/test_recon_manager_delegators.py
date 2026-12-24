@@ -107,6 +107,30 @@ def test_import_screenshot_delegates(manager):
     assert manager.import_screenshot({'png': 'b64'}) is True
 
 
+def test_submit_http_capture_delegates(manager):
+    response = {'status': 'ok', 'capture_id': 'c' * 32}
+    manager._api_client.submit_http_capture.return_value = response
+    capture = {'status': 'completed'}
+    observations = [{'version': 1, 'status': 200}]
+    assert (
+        manager.submit_http_capture(
+            'c' * 32,
+            'target-1',
+            'scan-1',
+            capture,
+            observations,
+        )
+        == response
+    )
+    manager._api_client.submit_http_capture.assert_called_once_with(
+        'c' * 32,
+        'target-1',
+        'scan-1',
+        capture,
+        observations,
+    )
+
+
 def test_update_job_status_delegates(manager):
     manager._api_client.update_job_status.return_value = True
     assert manager.update_job_status('j1', 2) is True

@@ -7,7 +7,7 @@ abstract interface contract via a minimal concrete subclass.
 
 import os
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from reverge_collector import data_model
@@ -190,6 +190,154 @@ def test_run_scan_propagates_execute_scan_exception(tmp_path):
     with patch('reverge_collector.tool_spec.scan_utils.init_tool_folder', fake_init_folder):
         with pytest.raises(RuntimeError, match='intentional execute failure'):
             t._run_scan(scan_input)
+
+
+class _FakeCapture:
+    def __init__(self, events, *, enter_error=None):
+        self.events = events
+        self.enter_error = enter_error
+
+    def __enter__(self):
+        self.events.append('capture_enter')
+        if self.enter_error is not None:
+            raise self.enter_error
+        return self
+
+    def close(self):
+        self.events.append('capture_close')
+
+    def attach_result(self, result):
+        self.events.append('capture_result')
+        result['http_capture'] = {'status': 'completed', 'captured': 1}
+        result['http_observations'] = [{'version': 1, 'status': 200}]
+        return result
+
+
+class _FakeActivation:
+    def __init__(self, events):
+        self.events = events
+
+    def __enter__(self):
+        self.events.append('activate_enter')
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.events.append('activate_exit')
+
+
+def _capture_scan_input(manager):
+    return SimpleNamespace(
+        id='schedule-1',
+        scan_id='scan-1',
+        target_id='target-1',
+        scan_thread=SimpleNamespace(recon_manager=manager),
+        current_tool=SimpleNamespace(name='stub'),
+    )
+
+
+def test_run_scan_captures_then_submits_after_close():
+    events = []
+    manager = MagicMock()
+    manager.submit_http_capture.side_effect = lambda *args: events.append('submit')
+    capture = _FakeCapture(events)
+    tool = _StubTool()
+    tool.http_capture_enabled = True
+    tool.execute_scan = lambda scan: events.append('execute')
+    scan_input = _capture_scan_input(manager)
+
+    with (
+        patch.object(tool, '_write_scan_inputs'),
+        patch('reverge_collector.tool_spec.http_capture.HttpCapture', return_value=capture),
+        patch(
+            'reverge_collector.tool_spec.http_capture.activate_http_capture',
+            return_value=_FakeActivation(events),
+        ),
+        patch(
+            'reverge_collector.tool_spec.uuid.uuid4',
+            return_value=SimpleNamespace(hex='c' * 32),
+        ),
+    ):
+        assert tool._run_scan(scan_input) is True
+
+    assert events == [
+        'capture_enter',
+        'activate_enter',
+        'execute',
+        'activate_exit',
+        'capture_close',
+        'capture_result',
+        'submit',
+    ]
+    manager.submit_http_capture.assert_called_once_with(
+        'c' * 32,
+        'target-1',
+        'scan-1',
+        {'status': 'completed', 'captured': 1},
+        [{'version': 1, 'status': 200}],
+    )
+
+
+def test_run_scan_submits_capture_without_masking_scanner_exception():
+    events = []
+    manager = MagicMock()
+    manager.submit_http_capture.side_effect = lambda *args: events.append('submit')
+    capture = _FakeCapture(events)
+    tool = _StubTool()
+    tool.http_capture_enabled = True
+
+    def fail_scan(scan):
+        events.append('execute')
+        raise RuntimeError('scanner failed')
+
+    tool.execute_scan = fail_scan
+    scan_input = _capture_scan_input(manager)
+    with (
+        patch.object(tool, '_write_scan_inputs'),
+        patch('reverge_collector.tool_spec.http_capture.HttpCapture', return_value=capture),
+        patch(
+            'reverge_collector.tool_spec.http_capture.activate_http_capture',
+            return_value=_FakeActivation(events),
+        ),
+    ):
+        with pytest.raises(RuntimeError, match='scanner failed'):
+            tool._run_scan(scan_input)
+
+    assert events[-4:] == ['activate_exit', 'capture_close', 'capture_result', 'submit']
+
+
+def test_run_scan_ignores_capture_startup_and_upload_failures():
+    events = []
+    manager = MagicMock()
+    manager.submit_http_capture.side_effect = RuntimeError('manager unavailable')
+    capture = _FakeCapture(events, enter_error=OSError('proxy unavailable'))
+    tool = _StubTool()
+    tool.http_capture_enabled = True
+    tool.execute_scan = lambda scan: events.append('execute')
+    scan_input = _capture_scan_input(manager)
+    with (
+        patch.object(tool, '_write_scan_inputs'),
+        patch('reverge_collector.tool_spec.http_capture.HttpCapture', return_value=capture),
+        patch('reverge_collector.tool_spec.http_capture.activate_http_capture') as activate,
+    ):
+        assert tool._run_scan(scan_input) is True
+
+    activate.assert_not_called()
+    assert events == ['capture_enter', 'execute', 'capture_close', 'capture_result']
+    manager.submit_http_capture.assert_called_once()
+
+
+def test_run_scan_does_not_start_capture_without_explicit_opt_in():
+    manager = MagicMock()
+    tool = _StubTool()
+    scan_input = _capture_scan_input(manager)
+    with (
+        patch.object(tool, '_write_scan_inputs'),
+        patch('reverge_collector.tool_spec.http_capture.HttpCapture') as capture_class,
+    ):
+        assert tool._run_scan(scan_input) is True
+
+    assert tool.execute_calls == [scan_input]
+    capture_class.assert_not_called()
+    manager.submit_http_capture.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

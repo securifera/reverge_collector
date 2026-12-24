@@ -1,0 +1,9 @@
+reverge-proxify is a Reverge-specific derivative of ProjectDiscovery Proxify.
+
+Upstream project: https://github.com/projectdiscovery/proxify
+Upstream release: v0.0.16
+Upstream commit: f16010973e183c74b8725e033af5a5d21f030817
+Upstream license: MIT, reproduced in LICENSE.upstream
+
+The derivative uses Proxify as a pinned Go module and adds a bounded,
+metadata-only HTTP observation sink for Reverge collector jobs.

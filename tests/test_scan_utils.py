@@ -10,6 +10,28 @@ import json
 
 import pytest
 
+
+def test_thread_executor_propagates_submission_context():
+    from reverge_collector.http_capture import (
+        activate_http_capture,
+        get_active_http_capture,
+    )
+    from reverge_collector.scan_utils import ThreadExecutorWrapper
+
+    class Capture:
+        enabled = True
+
+    capture = Capture()
+    executor = ThreadExecutorWrapper(max_workers=1)
+    with activate_http_capture(capture):
+        future = executor.submit(get_active_http_capture)
+    try:
+        assert future.result(timeout=2) is capture
+        assert get_active_http_capture() is None
+    finally:
+        executor.shutdown(wait=True)
+
+
 # ---------------------------------------------------------------------------
 # is_cloud_domain
 # ---------------------------------------------------------------------------

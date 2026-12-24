@@ -2106,6 +2106,22 @@ class ReconManager:
     def import_screenshot(self, data_dict: Dict[str, Any]) -> bool:
         return self._api_client.import_screenshot(data_dict)
 
+    def submit_http_capture(
+        self,
+        capture_id: str,
+        target_id: str,
+        scan_id: str,
+        capture: Dict[str, Any],
+        observations: List[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        return self._api_client.submit_http_capture(
+            capture_id,
+            target_id,
+            scan_id,
+            capture,
+            observations,
+        )
+
     def update_job_status(
         self,
         job_id: str,

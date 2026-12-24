@@ -462,6 +462,34 @@ class ApiClient:
         self._post('/api/screenshots', [data_dict])
         return True
 
+    def submit_http_capture(
+        self,
+        capture_id: str,
+        target_id: str,
+        scan_id: str,
+        capture: Dict[str, Any],
+        observations: List[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """Submit one tool execution's bounded HTTP observations.
+
+        ``capture_id`` is generated before the local proxy starts and makes a
+        retried encrypted POST idempotent on the server.  The response reports
+        how many observations were accepted and materialized.
+        """
+        payload = {
+            'capture_id': capture_id,
+            'target_id': target_id,
+            'scan_id': scan_id,
+            'capture': capture,
+            'observations': observations,
+        }
+        result = self._post(
+            '/api/collector/http-captures/',
+            payload,
+            expect_response=True,
+        )
+        return result if isinstance(result, dict) else None
+
     # ------------------------------------------------------------------
     # Collector Job endpoints
     # ------------------------------------------------------------------

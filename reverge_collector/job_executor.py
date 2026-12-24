@@ -23,6 +23,8 @@ from typing import Optional
 
 import requests
 
+from reverge_collector.http_capture import HttpCapture
+
 logger = logging.getLogger(__name__)
 
 # Cap on output returned to the server (64 KB).
@@ -68,7 +70,7 @@ def _text_result_with_overflow(output_text: str, output_bytes: bytes, exit_code:
 # ---------------------------------------------------------------------------
 
 
-def execute_shell(args: dict) -> dict:
+def execute_shell(args: dict, capture: Optional[HttpCapture] = None) -> dict:
     """Run a shell command and capture combined stdout+stderr.
 
     The command may be supplied as a raw string (``command``) or, to avoid
@@ -89,13 +91,22 @@ def execute_shell(args: dict) -> dict:
     else:
         command = args.get('command', '')
     try:
-        proc = subprocess.run(
-            command,
-            shell=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=timeout,
-        )
+        if capture is not None and capture.enabled:
+            proc = subprocess.run(
+                capture.wrap_argv(['/bin/sh', '-c', command]),
+                env=capture.environment,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=timeout,
+            )
+        else:
+            proc = subprocess.run(
+                command,
+                shell=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=timeout,
+            )
         return _text_result_with_overflow(
             proc.stdout.decode('utf-8', errors='replace'), proc.stdout, proc.returncode
         )
@@ -113,7 +124,7 @@ def execute_shell(args: dict) -> dict:
         }
 
 
-def execute_python(args: dict) -> dict:
+def execute_python(args: dict, capture: Optional[HttpCapture] = None) -> dict:
     """Write a Python script to a temp file, execute it, return output.
 
     The script may be supplied as a raw string (``script``) or, to avoid
@@ -137,8 +148,12 @@ def execute_python(args: dict) -> dict:
     try:
         with os.fdopen(fd, 'w') as f:
             f.write(script)
+        command = ['python3', script_path]
+        if capture is not None and capture.enabled:
+            command = capture.wrap_argv(command)
         proc = subprocess.run(
-            ['python3', script_path],
+            command,
+            env=capture.environment if capture is not None and capture.enabled else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             timeout=timeout,
@@ -684,4 +699,8 @@ def run_job(job_type: str, args_json) -> dict:
             'exit_code': -1,
             'output_type': 'text',
         }
+    if job_type in ('shell', 'python'):
+        with HttpCapture() as capture:
+            result = handler(args, capture=capture)
+        return capture.attach_result(result)
     return handler(args)

@@ -158,7 +158,8 @@ else
 fi 
 
 # install initial tools
-install_packages ca-certificates wget curl net-tools git screen jq unzip supervisor gnupg apt-transport-https
+install_packages ca-certificates wget curl net-tools git screen jq unzip supervisor gnupg apt-transport-https proxychains4
+verify_binary proxychains4 /usr/bin/proxychains4
 
 openssl s_client -showcerts -connect google.com:443 < /dev/null | sed -ne '/-BEGIN CERTIFICATE-/,/-END CERTIFICATE-/p' > ca.crt
 sudo cp ca.crt /usr/local/share/ca-certificates/
@@ -172,9 +173,8 @@ pip3 config set global.trusted-host "pypi.org files.pythonhosted.org pypi.python
 python3 -m pip install setuptools build poetry
 python3 -m pip install --upgrade requests
 
-# Build and install reverge_collector
-poetry build
-python3 -m pip install dist/reverge_collector*.whl
+# Build from the current project so older wheels in dist/ cannot enter the install.
+python3 -m pip install . || exit 1
 sudo mkdir -p /opt/collector
 sudo cp ./reverge_collector/scan_poller.py /opt/collector/
 
@@ -209,6 +209,36 @@ if ! (cd "$collector_source_dir/tools/http-fingerprint" &&
 fi
 rm -rf "$fingerprint_build_dir"
 verify_binary reverge-http-fingerprint /usr/local/bin/reverge-http-fingerprint
+
+# Build the job-scoped Proxify derivative. It emits bounded Reverge HTTP
+# observations and fingerprints responses without retaining raw traffic.
+proxify_build_dir=$(mktemp -d) || exit 1
+if ! (cd "$collector_source_dir/tools/reverge-proxify" &&
+    CGO_ENABLED=0 go build -buildvcs=false -trimpath -mod=readonly \
+        -o "$proxify_build_dir/reverge-proxify" .) ||
+    ! sudo install -m 0755 "$proxify_build_dir/reverge-proxify" \
+        /usr/local/bin/reverge-proxify; then
+    rm -rf "$proxify_build_dir"
+    echo 'INSTALL ERROR: could not build or install reverge-proxify' >&2
+    exit 1
+fi
+rm -rf "$proxify_build_dir"
+verify_binary reverge-proxify /usr/local/bin/reverge-proxify
+
+# Proxify reuses one collector-local CA. The private key stays in a root-only
+# directory while the public certificate is installed into the system trust
+# store for command-line clients routed through the per-job proxy.
+proxify_config_dir=/etc/reverge-proxify
+proxify_ca_file=/usr/local/share/ca-certificates/reverge-proxify.crt
+sudo install -d -m 0700 "$proxify_config_dir"
+if ! sudo /usr/local/bin/reverge-proxify \
+    -config-directory "$proxify_config_dir" -out-ca "$proxify_ca_file"; then
+    echo 'INSTALL ERROR: could not initialize the reverge-proxify CA' >&2
+    exit 1
+fi
+sudo chmod 0600 "$proxify_config_dir/cakey.pem"
+sudo chmod 0644 "$proxify_config_dir/cacert.pem" "$proxify_ca_file"
+sudo update-ca-certificates
 
 # Install naabu — built from the securifera fork's source.
 # Background: projectdiscovery's published release binaries (every tag we

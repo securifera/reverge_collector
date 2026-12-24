@@ -5,7 +5,7 @@
 ![Python](https://img.shields.io/badge/python-3.9+-blue.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)
-![Version](https://img.shields.io/badge/version-v1.2.0-orange.svg)
+![Version](https://img.shields.io/badge/version-v1.2.2-orange.svg)
 
 **A comprehensive, distributed security scanning and reconnaissance framework**
 
@@ -347,6 +347,31 @@ httpx_tool = Httpx()
 httpx_tool.args = "-favicon -td -t 100 -timeout 5"
 ```
 
+### Process HTTP Capture
+
+The installer builds the Reverge Proxify derivative at
+`/usr/local/bin/reverge-proxify`, installs `proxychains4`, and adds the
+collector-local interception CA to the system trust store. Shell and Python
+collector jobs receive a dedicated loopback proxy and temporary ProxyChains
+configuration for their execution lifetime. Captured responses are bounded,
+fingerprinted with WappalyzerGo, and submitted to the manager as target-scoped
+HTTP observations.
+
+Scheduled scan tools bypass interception by default because they already emit
+structured inventory and can use non-HTTP network protocols. A future tool that
+needs interception can opt in by setting `ToolSpec.http_capture_enabled = True`.
+
+The production paths can be overridden when packaging a collector with
+`REVERGE_PROXIFY_BIN`, `REVERGE_PROXYCHAINS_BIN`,
+`REVERGE_PROXIFY_CONFIG_DIR`, and `REVERGE_PROXIFY_CA_CERT`.
+
+ProxyChains covers dynamically linked TCP clients, while the injected proxy
+environment covers proxy-aware static clients. Raw sockets, UDP and QUIC,
+certificate-pinned clients, and applications with private trust stores are
+outside this capture path. ProxyChains works at the TCP connection layer, so
+non-HTTP TCP connections made by wrapped tools also enter Proxify's CONNECT
+path and can behave differently from a direct connection.
+
 ---
 
 ## 🧪 Testing
@@ -407,7 +432,12 @@ pip install -r requirements.txt
 
 ## 📋 Changelog
 
-### v1.2.0 (Current)
+### v1.2.2 (Current)
+
+- Aligned the package and runtime versions so pip recognizes the update.
+- The installer builds from the current checkout even when older wheels are present.
+
+### v1.2.0
 - ✅ Removed Luigi task orchestration in favour of direct tool execution
 - ✅ Introduced `ToolSpec` abstract base class — all 17 tools migrated
 - ✅ Extracted `ApiClient` for clean HTTP/encryption separation

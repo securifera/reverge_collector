@@ -47,10 +47,11 @@ Tools that expose Metasploit / Nuclei / Netexec module lists also override
 import json
 import logging
 import os
+import uuid
 from abc import ABC, abstractmethod
 from typing import Any, List, Optional
 
-from reverge_collector import data_model, scan_utils
+from reverge_collector import data_model, http_capture, scan_utils
 from reverge_collector.tool_runner import (
     import_already_done as _import_already_done,
 )
@@ -109,6 +110,10 @@ class ToolSpec(data_model.RevergeTool, ABC):
     # for tools whose output duplicates what is already persisted server-side
     # (and in ``tool_pre_import_json``), to avoid keeping two large copies.
     delete_output_after_import: bool = False
+    # Scanner subprocess interception is deliberately opt-in. Most scan tools
+    # already emit authoritative structured output, and proxying them can
+    # change network behavior or duplicate their imported inventory.
+    http_capture_enabled: bool = False
 
     # -----------------------------------------------------------------------
     # Initialisation
@@ -196,11 +201,117 @@ class ToolSpec(data_model.RevergeTool, ABC):
 
         try:
             self._write_scan_inputs(scan_input)
-            self.execute_scan(scan_input)
+            if self.http_capture_enabled:
+                self._execute_scan_with_http_capture(scan_input)
+            else:
+                self.execute_scan(scan_input)
             return True
         except Exception as e:
             logger.error('%s scan failed: %s', self.name, e, exc_info=True)
             raise
+
+    def _execute_scan_with_http_capture(self, scan_input: 'data_model.ScheduledScan') -> None:
+        """Execute one tool inside a target/scan-scoped HTTP capture context.
+
+        Capture is supplementary inventory enrichment.  Proxy startup,
+        activation, shutdown, parsing, and upload failures are logged and do
+        not change the tool's result.  An exception from ``execute_scan`` is
+        still raised after the capture is closed and submitted.
+        """
+        manager = self._capture_manager(scan_input)
+        if manager is None:
+            self.execute_scan(scan_input)
+            return
+
+        capture_id = uuid.uuid4().hex
+        capture = None
+        capture_entered = False
+        activation = None
+        activation_entered = False
+        try:
+            try:
+                capture = http_capture.HttpCapture()
+                capture.__enter__()
+                capture_entered = True
+            except Exception as exc:
+                logger.warning(
+                    '%s: HTTP capture unavailable during startup: %s',
+                    self.name,
+                    type(exc).__name__,
+                )
+
+            if capture_entered:
+                try:
+                    activation = http_capture.activate_http_capture(capture)
+                    activation.__enter__()
+                    activation_entered = True
+                except Exception as exc:
+                    logger.warning(
+                        '%s: HTTP capture activation failed: %s',
+                        self.name,
+                        type(exc).__name__,
+                    )
+
+            self.execute_scan(scan_input)
+        finally:
+            if activation_entered:
+                try:
+                    activation.__exit__(None, None, None)
+                except Exception as exc:
+                    logger.warning(
+                        '%s: HTTP capture deactivation failed: %s',
+                        self.name,
+                        type(exc).__name__,
+                    )
+            if capture is not None:
+                try:
+                    capture.close()
+                except Exception as exc:
+                    logger.warning(
+                        '%s: HTTP capture shutdown failed: %s',
+                        self.name,
+                        type(exc).__name__,
+                    )
+                self._submit_http_capture(manager, scan_input, capture_id, capture)
+
+    @staticmethod
+    def _capture_manager(scan_input: 'data_model.ScheduledScan'):
+        """Return the owning manager when this is a complete scheduled scan."""
+        scan_thread = getattr(scan_input, 'scan_thread', None)
+        manager = getattr(scan_thread, 'recon_manager', None)
+        if manager is None or not callable(getattr(manager, 'submit_http_capture', None)):
+            return None
+        if not getattr(scan_input, 'target_id', None) or not getattr(scan_input, 'scan_id', None):
+            return None
+        return manager
+
+    def _submit_http_capture(
+        self,
+        manager,
+        scan_input: 'data_model.ScheduledScan',
+        capture_id: str,
+        capture,
+    ) -> None:
+        """Best-effort upload that cannot mask the scanner's own outcome."""
+        try:
+            result = capture.attach_result({})
+            observations = result.get('http_observations', [])
+            capture_summary = result.get('http_capture', {})
+            if not isinstance(observations, list) or not isinstance(capture_summary, dict):
+                raise ValueError('invalid HTTP capture result')
+            manager.submit_http_capture(
+                capture_id,
+                scan_input.target_id,
+                scan_input.scan_id,
+                capture_summary,
+                observations,
+            )
+        except Exception as exc:
+            logger.warning(
+                '%s: HTTP capture upload failed: %s',
+                self.name,
+                type(exc).__name__,
+            )
 
     def _run_import(self, scan_input: 'data_model.ScheduledScan') -> bool:
         """Standard idempotent import: exists-check → already-done → parse → POST.

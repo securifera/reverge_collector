@@ -7,6 +7,7 @@ import threading
 import time
 import traceback
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import copy_context
 from functools import wraps
 from json import JSONDecodeError, JSONDecoder
 from typing import Any, Callable, Dict, List, Optional, Set
@@ -213,7 +214,8 @@ class ThreadExecutorWrapper:
             task_id = self.task_counter
             self.task_counter += 1
 
-        future = self.executor.submit(fn, *args, **kwargs)
+        context = copy_context()
+        future = self.executor.submit(context.run, fn, *args, **kwargs)
         with self.lock:
             self.futures_map[future] = task_id
         future.add_done_callback(self._internal_callback)

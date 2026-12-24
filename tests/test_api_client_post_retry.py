@@ -315,3 +315,39 @@ class TestUpdateJobsStatusBatch:
         with patch.object(client, '_post', return_value=True) as p:
             assert client.update_jobs_status_batch(entries) is True
         p.assert_called_once_with('/api/collector/jobs/status/', {'jobs': entries})
+
+
+class TestSubmitHttpCapture:
+    def test_posts_target_and_scan_scoped_capture(self):
+        client = _make_client()
+        response = {
+            'status': 'ok',
+            'capture_id': 'c' * 32,
+            'observations_received': 1,
+            'observations_processed': 1,
+            'imports': [],
+        }
+        observations = [{'version': 1, 'status': 200}]
+        capture = {'status': 'completed', 'captured': 1}
+        with patch.object(client, '_post', return_value=response) as post:
+            assert (
+                client.submit_http_capture(
+                    'c' * 32,
+                    'target-1',
+                    'scan-1',
+                    capture,
+                    observations,
+                )
+                == response
+            )
+        post.assert_called_once_with(
+            '/api/collector/http-captures/',
+            {
+                'capture_id': 'c' * 32,
+                'target_id': 'target-1',
+                'scan_id': 'scan-1',
+                'capture': capture,
+                'observations': observations,
+            },
+            expect_response=True,
+        )

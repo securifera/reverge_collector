@@ -144,3 +144,103 @@ def test_process_wrapper_use_shell_runs_through_shell():
     out = process_wrapper(['echo $((1+2))'], use_shell=True, store_output=True)
     assert out['exit_code'] == 0
     assert '3' in out['stdout']
+
+
+class _FakeCapture:
+    enabled = True
+
+    def __init__(self, proxy_command=False):
+        self.proxy_command = proxy_command
+
+    def is_proxy_command(self, command, *, use_shell=False):
+        return self.proxy_command
+
+    def wrap_argv(self, argv):
+        return ['proxychains4', '-q', '-f', '/tmp/job-proxychains.conf', *argv]
+
+    def environment_for(self, source=None):
+        return {'CUSTOM': (source or {}).get('CUSTOM', ''), 'HTTP_PROXY': 'job-proxy'}
+
+
+class _FakeProcess:
+    pid = 1234
+
+    def __init__(self):
+        self.stdin = io.BytesIO()
+        self.stdout = io.BytesIO(b'captured\n')
+        self.stderr = io.BytesIO(b'')
+
+    def wait(self):
+        return 0
+
+
+def test_process_wrapper_applies_active_capture(monkeypatch):
+    captured = {}
+
+    def fake_popen(args, **kwargs):
+        captured['args'] = args
+        captured['kwargs'] = kwargs
+        return _FakeProcess()
+
+    monkeypatch.setattr(proc_utils, 'get_active_http_capture', lambda: _FakeCapture())
+    monkeypatch.setattr(proc_utils.subprocess, 'Popen', fake_popen)
+
+    result = process_wrapper(
+        ['/usr/bin/curl', 'https://example.test'],
+        my_env={'CUSTOM': 'kept'},
+        store_output=True,
+    )
+
+    assert captured['args'][:4] == [
+        'proxychains4',
+        '-q',
+        '-f',
+        '/tmp/job-proxychains.conf',
+    ]
+    assert captured['args'][-2:] == ['/usr/bin/curl', 'https://example.test']
+    assert captured['kwargs']['shell'] is False
+    assert captured['kwargs']['env'] == {'CUSTOM': 'kept', 'HTTP_PROXY': 'job-proxy'}
+    assert result['stdout'] == 'captured\n'
+
+
+def test_process_wrapper_preserves_shell_command_shape_when_captured(monkeypatch):
+    captured = {}
+
+    def fake_popen(args, **kwargs):
+        captured['args'] = args
+        captured['kwargs'] = kwargs
+        return _FakeProcess()
+
+    monkeypatch.setattr(proc_utils, 'get_active_http_capture', lambda: _FakeCapture())
+    monkeypatch.setattr(proc_utils.subprocess, 'Popen', fake_popen)
+
+    process_wrapper(['printf "%s" "$1"', 'shell-name', 'value'], use_shell=True)
+
+    assert captured['args'][-5:] == [
+        '/bin/sh',
+        '-c',
+        'printf "%s" "$1"',
+        'shell-name',
+        'value',
+    ]
+    assert captured['kwargs']['shell'] is False
+
+
+def test_process_wrapper_never_proxies_the_capture_process(monkeypatch):
+    captured = {}
+
+    def fake_popen(args, **kwargs):
+        captured['args'] = args
+        captured['kwargs'] = kwargs
+        return _FakeProcess()
+
+    monkeypatch.setattr(
+        proc_utils, 'get_active_http_capture', lambda: _FakeCapture(proxy_command=True)
+    )
+    monkeypatch.setattr(proc_utils.subprocess, 'Popen', fake_popen)
+
+    process_wrapper(['/usr/local/bin/reverge-proxify', '-version'], my_env={'DIRECT': '1'})
+
+    assert captured['args'] == ['/usr/local/bin/reverge-proxify', '-version']
+    assert captured['kwargs']['env'] == {'DIRECT': '1'}
+    assert captured['kwargs']['shell'] is False

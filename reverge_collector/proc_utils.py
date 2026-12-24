@@ -13,6 +13,7 @@ from threading import Thread
 from typing import Any, Callable, Dict, List, Optional
 
 from reverge_collector.data_model import ToolExecutor
+from reverge_collector.http_capture import get_active_http_capture
 
 
 class ProcessStreamReader(Thread):
@@ -135,7 +136,20 @@ def process_wrapper(
             - 'stdout' (str): Standard output (if store_output=True)
             - 'stderr' (str): Standard error (if store_output=True)
     """
-    logging.getLogger(__name__).debug("Executing '%s'" % str(cmd_args))
+    capture = get_active_http_capture()
+    process_args = cmd_args
+    process_shell = use_shell
+    process_env = my_env
+    if capture is not None and not capture.is_proxy_command(cmd_args, use_shell=use_shell):
+        if use_shell:
+            shell_args = [cmd_args] if isinstance(cmd_args, str) else list(cmd_args)
+            process_args = capture.wrap_argv(['/bin/sh', '-c', *shell_args])
+            process_shell = False
+        else:
+            process_args = capture.wrap_argv(cmd_args)
+        process_env = capture.environment_for(my_env)
+
+    logging.getLogger(__name__).debug("Executing '%s'" % str(process_args))
 
     # Configure output capture based on parameters
     pipe_type = subprocess.DEVNULL
@@ -144,12 +158,12 @@ def process_wrapper(
 
     # Start the process
     p = subprocess.Popen(
-        cmd_args,
-        shell=use_shell,
+        process_args,
+        shell=process_shell,
         stdin=subprocess.PIPE,
         stdout=pipe_type,
         stderr=subprocess.PIPE,
-        env=my_env,
+        env=process_env,
     )
 
     # Provide process ID to callback if specified
