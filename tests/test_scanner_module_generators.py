@@ -132,6 +132,18 @@ class TestNmapGenerateModules:
         assert by_name['docker-version'].description == 'Detects the Docker service version.'
         assert by_name['domcon-brute'].description == 'Performs brute force password auditing.'
 
+    def test_the_line_nmap_starts_with_is_not_a_script(self):
+        from reverge_collector.nmap_scan import Nmap
+
+        banner = 'Starting Nmap 7.99SVN ( https://nmap.org ) at 2026-12-30 18:40 UTC\n'
+        with patch(
+            'reverge_collector.nmap_scan.process_wrapper',
+            return_value={'exit_code': 0, 'stdout': banner + '\n' + NMAP_SCRIPT_HELP_SAMPLE},
+        ):
+            modules = Nmap._generate_nmap_modules()
+
+        assert [m.name for m in modules] == ['http-title', 'ssl-cert', 'http-vuln-cve2017-5638']
+
     def test_module_args_include_script_flag(self):
         from reverge_collector.nmap_scan import Nmap
 

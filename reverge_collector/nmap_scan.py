@@ -174,15 +174,15 @@ class Nmap(ToolSpec):
 
                 # Line 1: Script name (not indented)
                 if not line.startswith('\t') and not line.startswith(' '):
-                    script_name = line.strip()
-
-                    # Line 2: Categories
-                    i += 1
-                    if i < len(lines) and lines[i].startswith('Categories:'):
-                        categories = lines[i].replace('Categories:', '').strip()
+                    # Line 2: Categories. nmap prints them under every
+                    # script's name, so a line with none under it is not a
+                    # script: the line nmap starts with, a warning.
+                    if not (i + 1 < len(lines) and lines[i + 1].startswith('Categories:')):
                         i += 1
-                    else:
-                        categories = ''
+                        continue
+                    script_name = line.strip()
+                    categories = lines[i + 1].replace('Categories:', '').strip()
+                    i += 2
 
                     # Optional: one or more `CPE:` lines (from cpe = "..." in .nse).
                     # If the script declares multiple CPEs (Lua table), each emits
