@@ -33,6 +33,23 @@ https://nmap.org/nsedoc/scripts/http-vuln-cve2017-5638.html
 """
 
 
+# What nmap prints when a script's description does not end in a newline: no
+# empty line before the next script
+NMAP_SCRIPT_HELP_NO_GAP = """\
+
+docker-version
+Categories: version
+CPE: cpe:2.3:a:docker:docker:*:*:*:*:*:*:*:*
+https://nmap.org/nsedoc/scripts/docker-version.html
+  Detects the Docker service version.
+domcon-brute
+Categories: intrusive brute
+CPE: cpe:2.3:a:ibm:lotus_domino:*:*:*:*:*:*:*:*
+https://nmap.org/nsedoc/scripts/domcon-brute.html
+  Performs brute force password auditing.
+"""
+
+
 class TestNmapGenerateModules:
     def test_parses_known_format(self):
         from reverge_collector.nmap_scan import Nmap
@@ -77,6 +94,43 @@ class TestNmapGenerateModules:
                 assert isinstance(out, list)
             except Exception:
                 pass
+
+    def test_each_script_keeps_the_cpe_it_declares(self):
+        """The forked nmap prints a script's CPE under its categories; a
+        script with none has none."""
+        from reverge_collector.nmap_scan import Nmap
+
+        with patch(
+            'reverge_collector.nmap_scan.process_wrapper',
+            return_value={'exit_code': 0, 'stdout': NMAP_SCRIPT_HELP_SAMPLE},
+        ):
+            modules = Nmap._generate_nmap_modules()
+
+        assert {m.name: m.cpe for m in modules} == {
+            'http-title': 'cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*',
+            'ssl-cert': None,
+            'http-vuln-cve2017-5638': 'cpe:2.3:a:apache:struts:*:*:*:*:*:*:*:*',
+        }
+
+    def test_a_script_after_a_description_with_no_last_newline_is_not_lost(self):
+        """nmap prints a description as the script wrote it. One written on a
+        single line (description = [[...]]) ends without a newline, so the
+        next script's name follows it with no empty line between them."""
+        from reverge_collector.nmap_scan import Nmap
+
+        with patch(
+            'reverge_collector.nmap_scan.process_wrapper',
+            return_value={'exit_code': 0, 'stdout': NMAP_SCRIPT_HELP_NO_GAP},
+        ):
+            modules = Nmap._generate_nmap_modules()
+
+        assert {m.name: m.cpe for m in modules} == {
+            'docker-version': 'cpe:2.3:a:docker:docker:*:*:*:*:*:*:*:*',
+            'domcon-brute': 'cpe:2.3:a:ibm:lotus_domino:*:*:*:*:*:*:*:*',
+        }
+        by_name = {m.name: m for m in modules}
+        assert by_name['docker-version'].description == 'Detects the Docker service version.'
+        assert by_name['domcon-brute'].description == 'Performs brute force password auditing.'
 
     def test_module_args_include_script_flag(self):
         from reverge_collector.nmap_scan import Nmap

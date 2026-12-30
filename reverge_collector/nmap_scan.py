@@ -207,8 +207,13 @@ class Nmap(ToolSpec):
                         if not lines[i].strip():
                             # Empty line marks end of this script entry
                             break
-                        if lines[i].startswith('\t') or lines[i].startswith('  '):
-                            description_parts.append(lines[i].strip())
+                        if not (lines[i].startswith('\t') or lines[i].startswith('  ')):
+                            # The next script's name with no empty line before
+                            # it: nmap prints a description as it was written,
+                            # and this one did not end in a newline. Left for
+                            # the loop above, or that script would be lost.
+                            break
+                        description_parts.append(lines[i].strip())
                         i += 1
 
                     # Create CollectionModule for this script
@@ -219,6 +224,9 @@ class Nmap(ToolSpec):
                     if cpe:
                         module.cpe = cpe
                     modules.append(module)
+                    # On the line that ended the description, which is looked
+                    # at again: it may be the next script's name
+                    continue
 
                 i += 1
 
